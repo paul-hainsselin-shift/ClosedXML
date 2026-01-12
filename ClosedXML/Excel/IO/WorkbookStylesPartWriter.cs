@@ -7,6 +7,7 @@ using System.Linq;
 using ClosedXML.Excel.Formatting;
 using ClosedXML.Utils;
 using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Office.CustomUI;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Spreadsheet;
 using static ClosedXML.Excel.XLWorkbook;
@@ -46,7 +47,8 @@ namespace ClosedXML.Excel.IO
             else
                 defaultFormatId = 0;
 
-            context.AddSharedStyle(defaultStyle,
+            context.AddSharedStyle(
+                defaultStyle,
                 new StyleInfo
                 {
                     StyleId = defaultFormatId,
@@ -72,6 +74,7 @@ namespace ClosedXML.Excel.IO
                 {
                     xlStyles.Add(s);
                 }
+
                 foreach (var s in worksheet.Internals.RowsCollection.Select(r => r.Value.StyleValue))
                 {
                     xlStyles.Add(s);
@@ -123,7 +126,8 @@ namespace ClosedXML.Excel.IO
                 var numberFormatId = context.SavedNumberFormats[xlStyle.NumberFormat.Format];
 
                 if (!context.SharedStyles.ContainsKey(xlStyle))
-                    context.AddSharedStyle(xlStyle,
+                    context.AddSharedStyle(
+                        xlStyle,
                         new StyleInfo
                         {
                             StyleId = styleCount++,
@@ -154,16 +158,112 @@ namespace ClosedXML.Excel.IO
                     if (CellFormatsAreEqual(f, ss.Value, compareAlignment: true))
                         break;
                 }
+
                 if (styleId == -1)
                     styleId = 0;
                 var si = ss.Value;
                 si.StyleId = (UInt32)styleId;
                 newSharedStyles.Add(ss.Key, si);
             }
+
             context.ClearSharedStyles();
             newSharedStyles.ForEach(kp => context.AddSharedStyle(kp.Key, kp.Value));
 
             AddDifferentialFormats(workbookStylesPart, workbook, context);
+            AddTableStyles(workbookStylesPart, workbook);
+        }
+
+        private static TableStyleValues? GetTableStyleElementType(XLTableStyleRegionValues region)
+        {
+            switch (region)
+            {
+                case XLTableStyleRegionValues.WholeTable: return TableStyleValues.WholeTable;
+                case XLTableStyleRegionValues.HeaderRow: return TableStyleValues.HeaderRow;
+                case XLTableStyleRegionValues.TotalRow: return TableStyleValues.TotalRow;
+                case XLTableStyleRegionValues.FirstColumn: return TableStyleValues.FirstColumn;
+                case XLTableStyleRegionValues.LastColumn: return TableStyleValues.LastColumn;
+                case XLTableStyleRegionValues.FirstRowStripe: return TableStyleValues.FirstRowStripe;
+                case XLTableStyleRegionValues.SecondRowStripe: return TableStyleValues.SecondRowStripe;
+                case XLTableStyleRegionValues.FirstColumnStripe: return TableStyleValues.FirstColumnStripe;
+                case XLTableStyleRegionValues.SecondColumnStripe: return TableStyleValues.SecondColumnStripe;
+                case XLTableStyleRegionValues.FirstHeaderCell: return TableStyleValues.FirstHeaderCell;
+                case XLTableStyleRegionValues.LastHeaderCell: return TableStyleValues.LastHeaderCell;
+                case XLTableStyleRegionValues.FirstTotalCell: return TableStyleValues.FirstTotalCell;
+                case XLTableStyleRegionValues.LastTotalCell: return TableStyleValues.LastTotalCell;
+                default: return null;
+            }
+        }
+
+        private static void AddTableStyles(WorkbookStylesPart workbookStylesPart, XLWorkbook workbook)
+        {
+            var styles = workbook.Styles;
+
+            if (styles.TableStyles.Count == 0 && string.IsNullOrEmpty(styles.DefaultTableStyle))
+                return;
+
+            if (workbookStylesPart.Stylesheet.TableStyles == null)
+                workbookStylesPart.Stylesheet.TableStyles = new TableStyles();
+
+            var tableStyles = workbookStylesPart.Stylesheet.TableStyles;
+
+            if (!string.IsNullOrEmpty(styles.DefaultTableStyle))
+                tableStyles.DefaultTableStyle = styles.DefaultTableStyle;
+            if (!string.IsNullOrEmpty(styles.DefaultPivotStyle))
+                tableStyles.DefaultPivotStyle = styles.DefaultPivotStyle;
+
+            var sortedNames = styles.TableStyles.Keys.OrderBy(n => n).ToList();
+            tableStyles.Count = (uint)sortedNames.Count;
+
+            var dxfReverseLookup = new Dictionary<XLDxfValue, int>();
+            foreach (var kvp in styles.DifferentialFormats)
+            {
+                // Skip on duplicate
+                if (!dxfReverseLookup.ContainsKey(kvp.Value))
+                {
+                    dxfReverseLookup.Add(kvp.Value, kvp.Key);
+                }
+            }
+
+            foreach (var name in sortedNames)
+            {
+                var ts = new TableStyle { Name = name, Pivot = false, Table = true };
+                var theme = styles.TableStyles[name];
+                uint count = 0;
+
+                foreach (var kvp in theme.RegionFormats)
+                {
+                    var region = kvp.Key;
+                    var dxfValue = kvp.Value;
+
+                    if (dxfReverseLookup.TryGetValue(dxfValue, out int dxfId))
+                    {
+                        var typeValue = GetTableStyleElementType(region);
+
+                        if (typeValue.HasValue)
+                        {
+                            var tse = new TableStyleElement();
+
+                            tse.Type = new EnumValue<TableStyleValues>(typeValue.Value);
+
+                            int size = 1;
+                            if (region == XLTableStyleRegionValues.FirstRowStripe) size = theme.RowStripe1BandSize;
+                            else if (region == XLTableStyleRegionValues.SecondRowStripe) size = theme.RowStripe2BandSize;
+                            else if (region == XLTableStyleRegionValues.FirstColumnStripe) size = theme.ColumnStripe1BandSize;
+                            else if (region == XLTableStyleRegionValues.SecondColumnStripe) size = theme.ColumnStripe2BandSize;
+
+                            if (size > 1) tse.Size = (uint)size;
+
+                            tse.FormatId = (uint)dxfId;
+
+                            ts.AppendChild(tse);
+                            count++;
+                        }
+                    }
+                }
+
+                ts.Count = count;
+                tableStyles.AppendChild(ts);
+            }
         }
 
         /// <summary>
@@ -175,7 +275,11 @@ namespace ClosedXML.Excel.IO
                 workbookStylesPart.Stylesheet.DifferentialFormats = new DifferentialFormats();
 
             var differentialFormats = workbookStylesPart.Stylesheet.DifferentialFormats;
-            differentialFormats.RemoveAllChildren();
+            if (workbook.Styles.TableStyles.Count == 0)
+            {
+                differentialFormats.RemoveAllChildren();
+            }
+
             FillDifferentialFormatsCollection(differentialFormats, context.DifferentialFormats);
 
             foreach (var ws in workbook.WorksheetsInternal)
@@ -239,7 +343,8 @@ namespace ClosedXML.Excel.IO
                 workbookStylesPart.Stylesheet.DifferentialFormats = null;
         }
 
-        private static void FillDifferentialFormatsCollection(DifferentialFormats differentialFormats,
+        private static void FillDifferentialFormatsCollection(
+            DifferentialFormats differentialFormats,
             Dictionary<XLStyleValue, int> dictionary)
         {
             dictionary.Clear();
@@ -259,7 +364,8 @@ namespace ClosedXML.Excel.IO
             }
         }
 
-        private static void AddConditionalDifferentialFormat(DifferentialFormats differentialFormats, IXLConditionalFormat cf,
+        private static void AddConditionalDifferentialFormat(
+            DifferentialFormats differentialFormats, IXLConditionalFormat cf,
             SaveContext context)
         {
             var differentialFormat = new DifferentialFormat();
@@ -292,7 +398,8 @@ namespace ClosedXML.Excel.IO
             context.DifferentialFormats.Add(styleValue, differentialFormats.Count() - 1);
         }
 
-        private static void AddStyleAsDifferentialFormat(DifferentialFormats differentialFormats, XLStyleValue style,
+        private static void AddStyleAsDifferentialFormat(
+            DifferentialFormats differentialFormats, XLStyleValue style,
             SaveContext context)
         {
             var differentialFormat = new DifferentialFormat();
@@ -309,9 +416,9 @@ namespace ClosedXML.Excel.IO
                 {
                     numberFormat.FormatCode = style.NumberFormat.Format;
                     numberFormat.NumberFormatId = (UInt32)(XLConstants.NumberOfBuiltInStyles +
-                        differentialFormats
-                            .Descendants<DifferentialFormat>()
-                            .Count(df => df.NumberingFormat != null && df.NumberingFormat.NumberFormatId != null && df.NumberingFormat.NumberFormatId.Value >= XLConstants.NumberOfBuiltInStyles));
+                                                           differentialFormats
+                                                               .Descendants<DifferentialFormat>()
+                                                               .Count(df => df.NumberingFormat != null && df.NumberingFormat.NumberFormatId != null && df.NumberingFormat.NumberFormatId.Value >= XLConstants.NumberOfBuiltInStyles));
                 }
                 else
                 {
@@ -372,6 +479,7 @@ namespace ClosedXML.Excel.IO
 
                 workbookStylesPart.Stylesheet.CellFormats.AppendChild(cellFormat);
             }
+
             workbookStylesPart.Stylesheet.CellFormats.Count = (UInt32)workbookStylesPart.Stylesheet.CellFormats.Count();
 
             static int GetOpenXmlTextRotation(XLAlignmentValue alignment)
@@ -383,7 +491,8 @@ namespace ClosedXML.Excel.IO
             }
         }
 
-        private static void ResolveCellStyleFormats(WorkbookStylesPart workbookStylesPart,
+        private static void ResolveCellStyleFormats(
+            WorkbookStylesPart workbookStylesPart,
             SaveContext context)
         {
             if (workbookStylesPart.Stylesheet.CellStyleFormats == null)
@@ -393,8 +502,7 @@ namespace ClosedXML.Excel.IO
             {
                 var info = styleInfo;
                 var foundOne =
-                    workbookStylesPart.Stylesheet.CellStyleFormats.Cast<CellFormat>().Any(
-                        f => CellFormatsAreEqual(f, info, compareAlignment: false));
+                    workbookStylesPart.Stylesheet.CellStyleFormats.Cast<CellFormat>().Any(f => CellFormatsAreEqual(f, info, compareAlignment: false));
 
                 if (foundOne) continue;
 
@@ -405,6 +513,7 @@ namespace ClosedXML.Excel.IO
 
                 workbookStylesPart.Stylesheet.CellStyleFormats.AppendChild(cellStyleFormat);
             }
+
             workbookStylesPart.Stylesheet.CellStyleFormats.Count =
                 (UInt32)workbookStylesPart.Stylesheet.CellStyleFormats.Count();
         }
@@ -470,16 +579,16 @@ namespace ClosedXML.Excel.IO
         {
             return
                 f.BorderId != null && styleInfo.BorderId == f.BorderId
-                && f.FillId != null && styleInfo.FillId == f.FillId
-                && f.FontId != null && styleInfo.FontId == f.FontId
-                && f.NumberFormatId != null && styleInfo.NumberFormatId == f.NumberFormatId
-                && QuotePrefixesAreEqual(f.QuotePrefix, styleInfo.IncludeQuotePrefix)
-                && (f.ApplyFill == null && styleInfo.Style.Fill == XLFillValue.Default ||
-                    f.ApplyFill != null && f.ApplyFill == ApplyFill(styleInfo))
-                && (f.ApplyBorder == null && styleInfo.Style.Border == XLBorderValue.Default ||
-                    f.ApplyBorder != null && f.ApplyBorder == ApplyBorder(styleInfo))
-                && (!compareAlignment || AlignmentsAreEqual(f.Alignment, styleInfo.Style.Alignment))
-                && ProtectionsAreEqual(f.Protection, styleInfo.Style.Protection)
+                                   && f.FillId != null && styleInfo.FillId == f.FillId
+                                   && f.FontId != null && styleInfo.FontId == f.FontId
+                                   && f.NumberFormatId != null && styleInfo.NumberFormatId == f.NumberFormatId
+                                   && QuotePrefixesAreEqual(f.QuotePrefix, styleInfo.IncludeQuotePrefix)
+                                   && (f.ApplyFill == null && styleInfo.Style.Fill == XLFillValue.Default ||
+                                       f.ApplyFill != null && f.ApplyFill == ApplyFill(styleInfo))
+                                   && (f.ApplyBorder == null && styleInfo.Style.Border == XLBorderValue.Default ||
+                                       f.ApplyBorder != null && f.ApplyBorder == ApplyBorder(styleInfo))
+                                   && (!compareAlignment || AlignmentsAreEqual(f.Alignment, styleInfo.Style.Alignment))
+                                   && ProtectionsAreEqual(f.Protection, styleInfo.Style.Protection)
                 ;
         }
 
@@ -510,7 +619,8 @@ namespace ClosedXML.Excel.IO
             }
         }
 
-        private static Dictionary<XLBorderValue, BorderInfo> ResolveBorders(WorkbookStylesPart workbookStylesPart,
+        private static Dictionary<XLBorderValue, BorderInfo> ResolveBorders(
+            WorkbookStylesPart workbookStylesPart,
             Dictionary<XLBorderValue, BorderInfo> sharedBorders)
         {
             if (workbookStylesPart.Stylesheet.Borders == null)
@@ -528,16 +638,21 @@ namespace ClosedXML.Excel.IO
                         foundOne = true;
                         break;
                     }
+
                     borderId++;
                 }
+
                 if (!foundOne)
                 {
                     var border = GetNewBorder(borderInfo);
                     workbookStylesPart.Stylesheet.Borders.AppendChild(border);
                 }
-                allSharedBorders.Add(borderInfo.Border,
+
+                allSharedBorders.Add(
+                    borderInfo.Border,
                     new BorderInfo { Border = borderInfo.Border, BorderId = (UInt32)borderId });
             }
+
             workbookStylesPart.Stylesheet.Borders.Count = (UInt32)workbookStylesPart.Stylesheet.Borders.Count();
             return allSharedBorders;
         }
@@ -559,6 +674,7 @@ namespace ClosedXML.Excel.IO
                     var leftBorderColor = new Color().FromClosedXMLColor<Color>(borderInfo.Border.LeftBorderColor);
                     leftBorder.AppendChild(leftBorderColor);
                 }
+
                 border.AppendChild(leftBorder);
             }
 
@@ -570,6 +686,7 @@ namespace ClosedXML.Excel.IO
                     var rightBorderColor = new Color().FromClosedXMLColor<Color>(borderInfo.Border.RightBorderColor);
                     rightBorder.AppendChild(rightBorderColor);
                 }
+
                 border.AppendChild(rightBorder);
             }
 
@@ -581,6 +698,7 @@ namespace ClosedXML.Excel.IO
                     var topBorderColor = new Color().FromClosedXMLColor<Color>(borderInfo.Border.TopBorderColor);
                     topBorder.AppendChild(topBorderColor);
                 }
+
                 border.AppendChild(topBorder);
             }
 
@@ -592,6 +710,7 @@ namespace ClosedXML.Excel.IO
                     var bottomBorderColor = new Color().FromClosedXMLColor<Color>(borderInfo.Border.BottomBorderColor);
                     bottomBorder.AppendChild(bottomBorderColor);
                 }
+
                 border.AppendChild(bottomBorder);
             }
 
@@ -604,6 +723,7 @@ namespace ClosedXML.Excel.IO
                         var DiagonalBorderColor = new Color().FromClosedXMLColor<Color>(borderInfo.Border.DiagonalBorderColor);
                         DiagonalBorder.AppendChild(DiagonalBorderColor);
                     }
+
                 border.AppendChild(DiagonalBorder);
             }
 
@@ -618,7 +738,8 @@ namespace ClosedXML.Excel.IO
             return convertedBorder.Equals(xlBorder.Key);
         }
 
-        private static Dictionary<XLFillValue, FillInfo> ResolveFills(WorkbookStylesPart workbookStylesPart,
+        private static Dictionary<XLFillValue, FillInfo> ResolveFills(
+            WorkbookStylesPart workbookStylesPart,
             Dictionary<XLFillValue, FillInfo> sharedFills)
         {
             if (workbookStylesPart.Stylesheet.Fills == null)
@@ -643,13 +764,16 @@ namespace ClosedXML.Excel.IO
                         foundOne = true;
                         break;
                     }
+
                     fillId++;
                 }
+
                 if (!foundOne)
                 {
                     var fill = GetNewFill(fillInfo, differentialFillFormat: false);
                     fills.AppendChild(fill);
                 }
+
                 allSharedFills.Add(fillInfo.Fill, new FillInfo { Fill = fillInfo.Fill, FillId = (UInt32)fillId });
             }
 
@@ -709,6 +833,7 @@ namespace ClosedXML.Excel.IO
                         if (foregroundColor.HasAttributes)
                             patternFill.AppendChild(foregroundColor);
                     }
+
                     break;
 
                 default:
@@ -756,15 +881,19 @@ namespace ClosedXML.Excel.IO
                         foundOne = true;
                         break;
                     }
+
                     fontId++;
                 }
+
                 if (!foundOne)
                 {
                     var font = GetNewFont(fontInfo);
                     workbookStylesPart.Stylesheet.Fonts.AppendChild(font);
                 }
+
                 newFonts.Add(fontInfo.Font, new FontInfo { Font = fontInfo.Font, FontId = (UInt32)fontId });
             }
+
             context.SharedFonts.Clear();
             foreach (var kp in newFonts)
                 context.SharedFonts.Add(kp.Key, kp.Value);
@@ -879,11 +1008,12 @@ namespace ClosedXML.Excel.IO
             if (workbookStylesPart.Stylesheet.NumberingFormats == null)
             {
                 workbookStylesPart.Stylesheet.NumberingFormats = new NumberingFormats();
-                workbookStylesPart.Stylesheet.NumberingFormats.AppendChild(new NumberingFormat()
-                {
-                    NumberFormatId = 0,
-                    FormatCode = ""
-                });
+                workbookStylesPart.Stylesheet.NumberingFormats.AppendChild(
+                    new NumberingFormat()
+                    {
+                        NumberFormatId = 0,
+                        FormatCode = ""
+                    });
             }
 
             var allSharedNumberFormats = new Dictionary<string, int>();
@@ -907,6 +1037,7 @@ namespace ClosedXML.Excel.IO
                         break;
                     }
                 }
+
                 if (partNumberFormat is null)
                 {
                     partNumberFormat = new NumberingFormat
@@ -916,8 +1047,10 @@ namespace ClosedXML.Excel.IO
                     };
                     workbookStylesPart.Stylesheet.NumberingFormats.AppendChild(partNumberFormat);
                 }
+
                 allSharedNumberFormats.Add(customNumberFormat, (Int32)partNumberFormat.NumberFormatId!.Value);
             }
+
             workbookStylesPart.Stylesheet.NumberingFormats.Count =
                 (UInt32)workbookStylesPart.Stylesheet.NumberingFormats.Count();
             return allSharedNumberFormats;
